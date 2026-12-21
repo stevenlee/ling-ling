@@ -11,7 +11,7 @@ This file implements:
                                   guard (Step 0) and reverse sentence search
                                   (Step 2)
   * Phase 3b — `_apply_structural_overlap`: prepends prev-chunk context
-  * Phase 4 — `_llm_topic_refine`: STUB (real impl arrives in P5)
+  * Phase 4 — `_llm_topic_refine`: cached LLM topic-shift refinement
   * Phase 5 — metadata enrichment via `Chunk.atomic_kinds`
 
 Public API
@@ -29,6 +29,7 @@ import json
 import logging
 import re
 from bisect import bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from hashlib import sha256
@@ -40,25 +41,27 @@ from services.md_block_scanner import Block, BlockKind, leaf_blocks, scan
 
 # ─── Boundary types ───────────────────────────────────────────────────
 
+
 class BoundaryKind(Enum):
     """Split-point classifications with priority weight.
 
     Higher weight = better place to cut. The chunker prefers high-weight
     boundaries when several are available within the snap window.
     """
+
     FRONTMATTER_END = ("frontmatter_end", 100)
-    H1              = ("h1", 100)
-    H2              = ("h2", 80)
-    HR              = ("hr", 70)
-    H3              = ("h3", 60)
-    LLM_TOPIC_SHIFT = ("llm_topic_shift", 50)   # P5 — inserted by Phase 4
-    H4_PLUS         = ("h4_plus", 40)
-    LIST_END        = ("list_end", 35)
-    PARAGRAPH       = ("paragraph", 30)
-    LIST_ITEM_END   = ("list_item_end", 28)
-    BLOCKQUOTE_END  = ("blockquote_end", 25)
-    SENTENCE        = ("sentence", 10)
-    FORCED          = ("forced", 0)
+    H1 = ("h1", 100)
+    H2 = ("h2", 80)
+    HR = ("hr", 70)
+    H3 = ("h3", 60)
+    LLM_TOPIC_SHIFT = ("llm_topic_shift", 50)  # P5 — inserted by Phase 4
+    H4_PLUS = ("h4_plus", 40)
+    LIST_END = ("list_end", 35)
+    PARAGRAPH = ("paragraph", 30)
+    LIST_ITEM_END = ("list_item_end", 28)
+    BLOCKQUOTE_END = ("blockquote_end", 25)
+    SENTENCE = ("sentence", 10)
+    FORCED = ("forced", 0)
 
     def __init__(self, label: str, weight: int):
         self.label = label
@@ -67,21 +70,21 @@ class BoundaryKind(Enum):
 
 @dataclass(frozen=True)
 class Boundary:
-    position: int                       # char offset where the cut would land
+    position: int  # char offset where the cut would land
     kind: BoundaryKind
-    section_path: tuple[str, ...]       # heading path AS OF this boundary
+    section_path: tuple[str, ...]  # heading path AS OF this boundary
 
 
 @dataclass(frozen=True)
 class Chunk:
-    text: str                           # includes any prepended overlap context
-    start: int                          # source offset, ignoring overlap prefix
-    end: int                            # source offset (exclusive)
+    text: str  # includes any prepended overlap context
+    start: int  # source offset, ignoring overlap prefix
+    end: int  # source offset (exclusive)
     section_path: tuple[str, ...]
-    boundary_type: BoundaryKind         # why this chunk ended here
-    atomic_kinds: tuple[BlockKind, ...] # atomic units present inside
-    overlap_chars: int = 0              # chars of prev-chunk context prepended
-    preceding_summary: str = ""         # P6 — LLM-generated summary (opt-in)
+    boundary_type: BoundaryKind  # why this chunk ended here
+    atomic_kinds: tuple[BlockKind, ...]  # atomic units present inside
+    overlap_chars: int = 0  # chars of prev-chunk context prepended
+    preceding_summary: str = ""  # P6 — LLM-generated summary (opt-in)
 
     def to_dict(self) -> dict:
         """JSON-safe serialization. `asdict()` would leak Enum objects."""
@@ -105,9 +108,9 @@ _SENTENCE_END_RE = re.compile(r"[。!?！？.]\s+|\n")
 
 # Overlap context markers — visible in the chunk text so downstream LLM
 # prompts can recognise "this is borrowed context".
-_OVERLAP_OPEN  = "<!-- ctx: prev-chunk-tail -->\n"
+_OVERLAP_OPEN = "<!-- ctx: prev-chunk-tail -->\n"
 _OVERLAP_CLOSE = "\n<!-- /ctx -->\n\n"
-_SUMMARY_OPEN  = "<!-- summary: prev-chunk -->\n"
+_SUMMARY_OPEN = "<!-- summary: prev-chunk -->\n"
 _SUMMARY_CLOSE = "\n<!-- /summary -->\n\n"
 
 # Splits paragraphs by blank lines. A "blank line" may contain whitespace.
@@ -115,6 +118,7 @@ _PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
 
 
 # ─── Content-hashed cache (P5 + P6) ───────────────────────────────────
+
 
 class _ContentHashCache:
     """Memory + optional-disk cache keyed by sha256(text).
@@ -133,6 +137,7 @@ class _ContentHashCache:
 
     def __init__(self, cache_dir: Path | str | None = None, subdir: str = ""):
         from typing import Any
+
         self._memory: dict[str, Any] = {}
         self._cache_dir: Path | None = None
         if cache_dir:
@@ -190,6 +195,7 @@ class _TopicShiftCache(_ContentHashCache):
 
 # ─── Splitter ─────────────────────────────────────────────────────────
 
+
 class ThoughtfulSplitter:
     """Structure-aware markdown chunker."""
 
@@ -205,10 +211,13 @@ class ThoughtfulSplitter:
         default_emit_summary: bool = False,
         llm=None,
         cache_dir: Path | str | None = None,
+        on_progress: Callable[[str], None] | None = None,
     ):
         self.target_size = target_size or settings.DIGEST_LIMIT
         self.max_size = max_size or int(self.target_size * settings.DIGEST_MAX_FACTOR)
-        self.min_size = min_size if min_size is not None else int(self.target_size * settings.DIGEST_MIN_FACTOR)
+        self.min_size = (
+            min_size if min_size is not None else int(self.target_size * settings.DIGEST_MIN_FACTOR)
+        )
         self.snap_window = snap_window if snap_window is not None else 2000
         self.overlap_chars = overlap_chars if overlap_chars is not None else settings.OVERLAP_CHARS
 
@@ -221,6 +230,7 @@ class ThoughtfulSplitter:
         # Phase 4: optional LLM for topic-shift detection. If None, P5 is a
         # silent no-op even when `use_llm=True` is passed at split time.
         self.llm = llm
+        self._on_progress = on_progress
 
         # Caches: default to memory-only; persist to disk when caller
         # passes `cache_dir` OR `THOUGHTFUL_CACHE_DIR` env is set upstream.
@@ -228,6 +238,7 @@ class ThoughtfulSplitter:
         # value types (lists vs strings) can't collide on key hash.
         if cache_dir is None:
             from core.config import THOUGHTFUL_CACHE_DIR
+
             cache_dir = THOUGHTFUL_CACHE_DIR
         self._topic_cache = _ContentHashCache(cache_dir, subdir="topic_shifts")
         self._summary_cache = _ContentHashCache(cache_dir, subdir="summaries")
@@ -236,6 +247,13 @@ class ThoughtfulSplitter:
             raise ValueError(
                 f"Invalid size config: min={self.min_size} < target={self.target_size} <= max={self.max_size}"
             )
+
+    def _report_progress(self, message: str) -> None:
+        if self._on_progress is not None:
+            try:
+                self._on_progress(message)
+            except Exception:
+                logging.warning("Splitter progress callback failed", exc_info=True)
 
     # Back-compat: TextSplitter exposes `chunk_size`; IngestionPipeline reads
     # it directly. Aliasing target_size keeps the call site polymorphic.
@@ -258,13 +276,14 @@ class ThoughtfulSplitter:
             # Whole document fits in one chunk — no need to walk the algorithm.
             return [self._single_chunk(text)]
 
+        self._report_progress("正在分析文件結構")
         blocks = scan(text)
         leaves = leaf_blocks(blocks)
         boundaries = self._build_boundaries(blocks)
         chunks_raw = self._greedy_chunk(text, leaves, boundaries)
 
         if use_llm:
-            chunks_raw = self._llm_topic_refine(text, chunks_raw, leaves)  # P5: currently a no-op
+            chunks_raw = self._llm_topic_refine(text, chunks_raw, leaves)
 
         # Phase 3b structural overlap auto-disables when emit_summary is True;
         # the LLM-generated summary is a higher-quality context carrier and
@@ -272,7 +291,9 @@ class ThoughtfulSplitter:
         apply_overlap = self.overlap_chars > 0 and not emit_summary
         apply_summary = emit_summary and self.llm is not None
         chunks = self._finalize(
-            text, leaves, chunks_raw,
+            text,
+            leaves,
+            chunks_raw,
             apply_overlap=apply_overlap,
             apply_summary=apply_summary,
         )
@@ -285,25 +306,37 @@ class ThoughtfulSplitter:
         constructor kwargs, so e.g. CounterAgent can opt out of P5 LLM
         refinement without modifying the call site.
         """
-        return [c.text for c in self.split_thoughtful(
-            text, use_llm=self._default_use_llm, emit_summary=self._default_emit_summary,
-        )]
+        return [
+            c.text
+            for c in self.split_thoughtful(
+                text,
+                use_llm=self._default_use_llm,
+                emit_summary=self._default_emit_summary,
+            )
+        ]
 
     def split_text_with_spans(self, text: str) -> list[dict]:
         """Back-compat shim — drop-in replacement for `TextSplitter.split_text_with_spans`."""
-        return [c.to_dict() for c in self.split_thoughtful(
-            text, use_llm=self._default_use_llm, emit_summary=self._default_emit_summary,
-        )]
+        return [
+            c.to_dict()
+            for c in self.split_thoughtful(
+                text,
+                use_llm=self._default_use_llm,
+                emit_summary=self._default_emit_summary,
+            )
+        ]
 
     # ── Single-chunk short-circuit ────────────────────────────────────
 
     def _single_chunk(self, text: str) -> Chunk:
         blocks = scan(text)
         leaves = leaf_blocks(blocks)
-        atomic_kinds = tuple(sorted(
-            {b.kind for b in blocks if b.atomic},
-            key=lambda k: k.value,
-        ))
+        atomic_kinds = tuple(
+            sorted(
+                {b.kind for b in blocks if b.atomic},
+                key=lambda k: k.value,
+            )
+        )
         # Section path = the deepest heading active when the document ends.
         section_path = self._section_path_at(len(text), self._build_section_index(leaves))
         return Chunk(
@@ -323,10 +356,7 @@ class ThoughtfulSplitter:
         prev: Block | None = None
 
         # Skip BLANK (coverage filler) and LIST (virtual container).
-        content_blocks = [
-            b for b in blocks
-            if b.kind not in (BlockKind.BLANK, BlockKind.LIST)
-        ]
+        content_blocks = [b for b in blocks if b.kind not in (BlockKind.BLANK, BlockKind.LIST)]
 
         for cb in content_blocks:
             # Update section_path BEFORE emitting boundary so a boundary
@@ -337,11 +367,13 @@ class ThoughtfulSplitter:
 
             if prev is not None:
                 kind = self._boundary_kind(prev, cb)
-                boundaries.append(Boundary(
-                    position=cb.start,
-                    kind=kind,
-                    section_path=tuple(section_path),
-                ))
+                boundaries.append(
+                    Boundary(
+                        position=cb.start,
+                        kind=kind,
+                        section_path=tuple(section_path),
+                    )
+                )
 
             prev = cb
 
@@ -429,7 +461,11 @@ class ThoughtfulSplitter:
 
             if chosen_end is None:
                 chosen_end, chosen_kind = self._recursive_fallback(
-                    text, cursor, max_end, atomics, atomic_starts,
+                    text,
+                    cursor,
+                    max_end,
+                    atomics,
+                    atomic_starts,
                 )
 
             # Section path for THIS chunk: the section we're in just inside the
@@ -451,7 +487,7 @@ class ThoughtfulSplitter:
         section_path: list[str] = []
         for b in leaves:
             if b.kind == BlockKind.HEADING:
-                section_path = section_path[:max(0, b.level - 1)] + [b.heading_text]
+                section_path = section_path[: max(0, b.level - 1)] + [b.heading_text]
                 index.append((b.start, tuple(section_path)))
         return index
 
@@ -606,9 +642,15 @@ class ThoughtfulSplitter:
         atomic_starts = [a.start for a in atomics]
 
         refined: list[tuple[int, int, BoundaryKind, tuple[str, ...]]] = []
-        for chunk_tuple in chunks_raw:
+        for i, chunk_tuple in enumerate(chunks_raw, 1):
+            self._report_progress(f"正在檢查主題分段 {i}/{len(chunks_raw)}")
             sub_chunks = self._refine_one(
-                text, chunk_tuple, leaves, heading_offsets, atomics, atomic_starts,
+                text,
+                chunk_tuple,
+                leaves,
+                heading_offsets,
+                atomics,
+                atomic_starts,
             )
             refined.extend(sub_chunks)
         return refined
@@ -730,7 +772,7 @@ class ThoughtfulSplitter:
             tail = chunk_text[cursor:].rstrip()
             if tail:
                 spans.append((cursor, cursor + len(tail)))
-        return [s for s in spans if chunk_text[s[0]:s[1]].strip()]
+        return [s for s in spans if chunk_text[s[0] : s[1]].strip()]
 
     # ── Phase 5 + 3b: finalize chunks with metadata + overlap ─────────
 
@@ -750,6 +792,7 @@ class ThoughtfulSplitter:
 
             preceding_summary = ""
             if apply_summary and i > 0:
+                self._report_progress(f"正在準備分段銜接摘要 {i}/{len(chunks_raw) - 1}")
                 prev_start, prev_end, _, _ = chunks_raw[i - 1]
                 preceding_summary = self._fetch_summary(text[prev_start:prev_end])
 
@@ -769,16 +812,18 @@ class ThoughtfulSplitter:
             else:
                 chunk_text = base_text
 
-            chunks.append(Chunk(
-                text=chunk_text,
-                start=start,
-                end=end,
-                section_path=section_path,
-                boundary_type=kind,
-                atomic_kinds=atomic_kinds,
-                overlap_chars=overlap_n,
-                preceding_summary=preceding_summary,
-            ))
+            chunks.append(
+                Chunk(
+                    text=chunk_text,
+                    start=start,
+                    end=end,
+                    section_path=section_path,
+                    boundary_type=kind,
+                    atomic_kinds=atomic_kinds,
+                    overlap_chars=overlap_n,
+                    preceding_summary=preceding_summary,
+                )
+            )
         return chunks
 
     # ── Phase 5 (P6): preceding summary via LLM ───────────────────────
@@ -854,7 +899,7 @@ class ThoughtfulSplitter:
             source = last_para.text.rstrip()
         else:
             # No paragraph in prev chunk — take last `budget` chars of raw text.
-            source = text[max(prev_start, prev_end - budget):prev_end].rstrip()
+            source = text[max(prev_start, prev_end - budget) : prev_end].rstrip()
 
         if len(source) <= budget:
             return (source, len(source))
@@ -871,5 +916,5 @@ class ThoughtfulSplitter:
         # Fallback: snap forward at first whitespace.
         ws = trimmed.find(" ")
         if 0 < ws < len(trimmed) - 1:
-            return (trimmed[ws + 1:], len(trimmed) - ws - 1)
+            return (trimmed[ws + 1 :], len(trimmed) - ws - 1)
         return (trimmed, len(trimmed))

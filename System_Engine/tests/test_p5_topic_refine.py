@@ -78,6 +78,44 @@ def _splitter(stub_llm=None, **kw):
     return ThoughtfulSplitter(**defaults)
 
 
+def test_progress_visible_before_topic_llm_call(tmp_path):
+    messages = []
+
+    class ProgressLLM(StubLLM):
+        def find_topic_shifts(self, paragraphs, prompt_version="v1"):
+            assert messages[-1].startswith("正在檢查主題分段 ")
+            return super().find_topic_shifts(paragraphs, prompt_version)
+
+    llm = ProgressLLM()
+    splitter = _splitter(
+        llm,
+        target_size=2000,
+        max_size=10000,
+        cache_dir=tmp_path,
+        on_progress=messages.append,
+    )
+    chunks = splitter.split_text_with_spans(_long_paragraph_chunk())
+
+    assert chunks
+    assert llm.calls
+    assert messages[0] == "正在分析文件結構"
+    progress = [m for m in messages if m.startswith("正在檢查主題分段 ")]
+    total = len(progress)
+    assert progress == [f"正在檢查主題分段 {i}/{total}" for i in range(1, total + 1)]
+
+
+def test_progress_failure_does_not_interrupt_split(tmp_path, caplog):
+    def broken_progress(message):
+        raise OSError("console unavailable")
+
+    text = _long_paragraph_chunk()
+    baseline = _splitter(StubLLM(), cache_dir=tmp_path / "baseline")
+    splitter = _splitter(StubLLM(), cache_dir=tmp_path / "failure", on_progress=broken_progress)
+
+    assert splitter.split_text_with_spans(text) == baseline.split_text_with_spans(text)
+    assert "Splitter progress callback failed" in caplog.text
+
+
 # ─── _TopicShiftCache ────────────────────────────────────────────────
 
 

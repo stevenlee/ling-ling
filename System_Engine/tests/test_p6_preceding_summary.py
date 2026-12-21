@@ -76,6 +76,23 @@ def _splitter(stub_llm=None, **kw):
     return ThoughtfulSplitter(**defaults)
 
 
+def test_progress_visible_before_summary_llm_call(tmp_path):
+    messages = []
+
+    class ProgressLLM(StubSummaryLLM):
+        def summarize_for_context(self, text, prompt_version="v1", max_chars=200):
+            assert messages[-1].startswith("正在準備分段銜接摘要 ")
+            return super().summarize_for_context(text, prompt_version, max_chars)
+
+    llm = ProgressLLM()
+    splitter = _splitter(llm, cache_dir=tmp_path, on_progress=messages.append)
+    chunks = splitter.split_thoughtful(_long_paragraph_text(), use_llm=False, emit_summary=True)
+
+    assert len(chunks) > 1
+    assert llm.calls
+    assert messages[-1] == f"正在準備分段銜接摘要 {len(chunks) - 1}/{len(chunks) - 1}"
+
+
 # ─── summarize_for_context contract ─────────────────────────────────
 
 

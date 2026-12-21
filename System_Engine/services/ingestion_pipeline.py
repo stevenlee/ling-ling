@@ -102,6 +102,7 @@ class IngestionPipeline:
                 default_use_llm=settings.THOUGHTFUL_USE_LLM_FOR_INGEST,
                 default_emit_summary=THOUGHTFUL_EMIT_SUMMARY,
                 llm=self.llm,  # Phase 4 topic-shift detector reaches the LLM through this
+                on_progress=ui.set_status,
             )
         else:
             self.splitter = TextSplitter()
@@ -129,26 +130,22 @@ class IngestionPipeline:
     # ── Public entry points ──────────────────────────────────────────
 
     def ingest_markdown(self, content: str, source_filepath: Path):
+        ui.set_status(f"正在整理來源：{source_filepath.name}")
         # Source pre-passes (in-memory, never edits the source file):
         #   0c strip_boilerplate — drop Gutenberg license/TOC.
         #   0d flatten_linenumber_tables — OCR page-line-number tables → prose.
         #   0b normalize_structure — promote plain-text chapter cues to markdown
         #      headings, but only for docs that lack markdown structure.
-        from services.source_prep import (
-            flatten_linenumber_tables,
-            normalize_structure,
-            strip_boilerplate,
-        )
+        from services.source_prep import prepare_source
 
-        content, _stripped = strip_boilerplate(content)
-        content, _flattened = flatten_linenumber_tables(content)
-        content, _normed = normalize_structure(content)
+        content, (_stripped, _flattened, _normed) = prepare_source(content)
         if _stripped or _flattened or _normed:
             logging.info(
                 f"Source prep on {source_filepath.name}: strip={_stripped} "
                 f"flatten={_flattened} normalize={_normed}"
             )
         meta = parse_markdown_metadata(content)
+        ui.set_status(f"正在選擇處理設定：{source_filepath.name}")
         doc_config = self._resolve_routing(meta, content, source_filepath)
 
         if len(content) > self.splitter.chunk_size + 1000:
@@ -465,6 +462,7 @@ class IngestionPipeline:
         run_started = time.perf_counter()
         stage_ms: dict[str, int] = {}
         split_started = time.perf_counter()
+        ui.set_status(f"正在分段：{source_filepath.name}")
         chunk_spans = self.splitter.split_text_with_spans(content)
         stage_ms["split"] = self._elapsed_ms(split_started)
         chunks = [s["text"] for s in chunk_spans]
