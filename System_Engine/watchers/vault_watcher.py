@@ -270,6 +270,9 @@ class VaultWatcher(watchdog.events.FileSystemEventHandler):
                     )
                 except Exception as e:
                     logging.error(f"Vault: Failed to write back enriched tags for {title}: {e}")
+                # Index the persisted snapshot and its tags after the write attempt.
+                content = filepath.read_text(encoding="utf-8")
+                final_tags = parse_markdown_metadata(content).get("tags", [])
 
             from core.ui import ui
 

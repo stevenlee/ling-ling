@@ -136,3 +136,32 @@ class TestVaultWatcherReadingIndex:
 
         rag.delete_document.assert_called_once_with("Article L")
         mock_update.assert_called_once_with(sync_reading_index=True)
+
+
+def test_rag_sync_uses_persisted_snapshot_after_tag_enrichment(monkeypatch, tmp_path):
+    page = tmp_path / "Article.md"
+    original = "---\ntags: [人工智慧]\n---\n\nKeep this body.\n"
+    page.write_text(original, encoding="utf-8")
+    rag = MagicMock()
+    watcher = VaultWatcher(rag)
+    monkeypatch.setattr("core.config.PAGES_DIR", tmp_path)
+    monkeypatch.setattr("core.config.TAG_MAP_FILE", tmp_path / "tags.json")
+    monkeypatch.setattr("core.tag_manager.TagManager.get_equivalent", lambda *_: "ai")
+    monkeypatch.setattr("core.vault_utils.update_wiki_index", MagicMock())
+    monkeypatch.setattr("watchers.vault_watcher.global_busy_state.try_set_busy", lambda: True)
+    monkeypatch.setattr("watchers.vault_watcher.global_busy_state.set_busy", MagicMock())
+
+    # Exercise the successful write and a failure before the file was changed.
+    for write_failure in (False, True):
+        page.write_text(original, encoding="utf-8")
+        rag.reset_mock()
+        if write_failure:
+            monkeypatch.setattr(
+                watcher, "_update_file_tags", MagicMock(side_effect=OSError("disk"))
+            )
+        watcher._process_modification(page, "Article")
+        expected_tags = ["人工智慧"] if write_failure else ["ai"]
+        assert (page.read_text(encoding="utf-8") == original) == write_failure
+        rag.add_document.assert_called_once_with(
+            page, "Article", page.read_text(encoding="utf-8"), tags=expected_tags
+        )
