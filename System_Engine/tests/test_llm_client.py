@@ -755,6 +755,31 @@ class TestExtractClaimsAppliesWhen:
         assert result == {"valid": False, "claims": []}
 
 
+class TestGenerateStructured:
+    _SCHEMA = {"type": "object", "properties": {"tags": {"type": "array"}}}
+
+    def test_structured_output_leaves_reasoning_models_thinking_room(self, monkeypatch):
+        calls = []
+        client = LLMClient.__new__(LLMClient)
+
+        def fake_complete_text(**kwargs):
+            calls.append(kwargs)
+            return '{"tags": ["topology"]}'
+
+        monkeypatch.setattr(client, "_complete_text", fake_complete_text)
+        result = client.generate_structured("Tag this note.", self._SCHEMA)
+
+        assert result == {"tags": ["topology"]}
+        assert calls and all(call["max_tokens"] is None for call in calls)
+
+    def test_reasoning_cut_off_before_json_returns_empty(self, monkeypatch):
+        truncated = "*   Document Title: Example (Synthesis)\n    *   Content Summary: The doc"
+        client = LLMClient.__new__(LLMClient)
+        monkeypatch.setattr(client, "_complete_text", lambda **k: truncated)
+
+        assert client.generate_structured("Tag this note.", self._SCHEMA) == {}
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 

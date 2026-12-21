@@ -1536,7 +1536,12 @@ class LLMClient:
                 system_prompt=system_prompt,
                 user_msg=user_msg,
                 temperature=0.2,
-                max_tokens=1000,
+                # Reasoning models (gemma4 via Ollama) count thinking tokens
+                # against max_tokens; a 1000 cap was spent entirely on
+                # reasoning, so every call ended at finish_reason=length with
+                # no JSON and tag_optimizer re-picked the same untagged note
+                # every hour. Same fix as extract_claims / part digest.
+                max_tokens=None,
                 trace_context={"stage": "generate_structured"},
             )
             return parsed if isinstance(parsed, dict) else {}
