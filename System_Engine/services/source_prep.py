@@ -139,7 +139,7 @@ def _is_linenumber_table(rows: list[list[str]], relaxed: bool = False) -> bool:
     firsts = [r[0] for r in rows if not _is_blank_cell(r[0])]
     if not firsts:
         return True  # all-blank number column (`| - | text |`): still line-layout
-    digits = [c for c in firsts if c.isdigit()]
+    digits = [c for c in firsts if c.isdecimal()]
     if len(digits) / len(firsts) < 0.8:
         return False
     nums = [int(c) for c in digits]
@@ -314,3 +314,11 @@ def strip_boilerplate(text: str) -> tuple[str, list[str]]:
         removed.append(f"toc_section x{n}")
 
     return fm + body.lstrip("\n"), removed
+
+
+def prepare_source(text: str) -> tuple[str, tuple[list[str], list[str], list[str]]]:
+    """Return the text used for ingestion offsets and each pre-pass log."""
+    text, stripped = strip_boilerplate(text)
+    text, flattened = flatten_linenumber_tables(text)
+    text, normalized = normalize_structure(text)
+    return text, (stripped, flattened, normalized)

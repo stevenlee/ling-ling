@@ -107,6 +107,8 @@ _BRAIN_OPS = {
 }
 
 _KB_OPS = {"kb_zip", "kb_unzip", "kb_reset"}
+_CHAT_RETRIEVED_SNIPPET_MAX_CHARS = 20_000
+_CHAT_SUPPLEMENTAL_CONTEXT_LIMIT = 40_000
 
 
 def _trigger_hit(token: str, text: str) -> bool:
@@ -179,6 +181,8 @@ def load_section_sources(
     explicit = {t.split("|")[0].strip() for t in target_entities}
     max_chars = LOAD_SOURCES_MAX_CHARS_PER_SOURCE
     sources: list[str] = []
+    located_docs: set[str] = set()
+    unreadable = 0
     if total > len(parts):
         sources.append(
             f"> 章節定位：問題指定的章節共涵蓋 {total} 個 Part，"
@@ -186,18 +190,27 @@ def load_section_sources(
         )
     for part in parts:
         if part.title in explicit:
+            located_docs.add(part.path.parent.name)
             continue  # already loaded as an explicit link
         try:
             text, _ = strip_body_frontmatter(part.path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError) as e:
             logging.warning(f"Section locate: cannot read {part.title}: {e}")
+            unreadable += 1
             continue
         if max_chars > 0 and len(text) > max_chars:
-            text = text[:max_chars].rstrip() + "\n\n<!-- truncated by section locate -->"
+            text = text[:max_chars].rstrip() + "\n\n> 此 Part 僅提供開頭，內容可能不完整。"
+        located_docs.add(part.path.parent.name)
         sources.append(
             f"## Source: {part.title}（章節定位：§{part.label}｜{part.heading}）\n\n{text}"
         )
-    return sources, {part.path.parent.name for part in parts}
+    if unreadable:
+        sources.insert(
+            0, f"> 章節定位：{unreadable} 個 Part 無法讀取，回答時請說明內容可能不完整。"
+        )
+    if any(part.approximate for part in parts):
+        sources.insert(0, "> 章節定位：部分結果來自 Part 的章節標記，章節範圍可能不完整。")
+    return sources, located_docs
 
 
 class CommandDispatcher:
@@ -348,11 +361,17 @@ class CommandDispatcher:
         linked = [t for t in target_entities if t.split("|")[0].strip() not in located_docs]
         loaded_sources = load_linked_sources(linked) + section_sources
         relevant = self.rag.query_similar_notes(query_content, top_k=settings.SEARCH_DEPTH)
-        context_parts = []
-        if loaded_sources:
-            context_parts.extend(loaded_sources)
-        if relevant:
-            context_parts.extend(relevant)
+        context_parts = loaded_sources
+        remaining = _CHAT_SUPPLEMENTAL_CONTEXT_LIMIT - sum(map(len, loaded_sources))
+        for snippet in relevant or []:
+            if remaining <= 0:
+                break
+            # An atomic Markdown block can exceed the retrieval chunk target.
+            max_chars = min(remaining, _CHAT_RETRIEVED_SNIPPET_MAX_CHARS)
+            if len(snippet) > max_chars:
+                snippet = snippet[:max_chars].rstrip() + "\n\n> 此檢索片段僅提供開頭。"
+            context_parts.append(snippet)
+            remaining -= len(snippet)
 
         context = (
             "\n---\n".join(context_parts)

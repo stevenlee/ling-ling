@@ -149,6 +149,7 @@ class LLMClient:
         retries: int = 3,
         reasoning_effort: str | None = None,
         trace_context: dict | None = None,
+        reject_truncated_reasoning: bool = False,
     ) -> str:
         temperature = settings.CREATIVITY if temperature is None else temperature
         max_tokens = settings.MAX_OUTPUT if max_tokens is None else max_tokens
@@ -177,6 +178,12 @@ class LLMClient:
                     reasoning_effort=reasoning_effort,
                 )
             )
+            if (
+                reject_truncated_reasoning
+                and retry_meta.get("response_channel") == "reasoning"
+                and retry_meta.get("finish_reason") == "length"
+            ):
+                raise ValueError("模型輸出達到長度上限，未能完成回答。請縮小問題或減少來源。")
 
             try:
                 metadata = {
@@ -547,8 +554,16 @@ class LLMClient:
             lang_hint = self._get_lang_hint()
             system_prompt = (
                 "You are Ling-Ling's question-answering interface.\n\n"
-                f"Answer the user's question directly in {lang_hint}.\n"
+                "Answer directly in the language explicitly requested by the user.\n"
+                f"If the user does not specify an answer language, use {lang_hint}.\n"
                 "Use the provided knowledge context only as reference material.\n"
+                "For questions about specified sources, answer each requested point using evidence "
+                "from the corresponding source. In comparisons, identify each source by its full "
+                "document title and Part number when available. Verify that the cited passage "
+                "describes the same person, relationship, or claim as your answer. "
+                "When discussing research, distinguish a theorem's conclusion and conditions "
+                "from the findings of experiments. Use quotation marks for verbatim excerpts "
+                "and label paraphrases as such.\n"
                 "Do not rewrite, summarize, or continue the context unless the user explicitly asks for that.\n"
                 "If the context is irrelevant or insufficient, say so briefly and answer from the project identity information.\n"
                 "When the user asks what Ling-Ling is, describe Ling-Ling as an Obsidian-vault-based agentic RAG knowledge system "
@@ -568,6 +583,7 @@ class LLMClient:
                 system_prompt,
                 user_msg,
                 temperature=temperature,
+                reject_truncated_reasoning=not use_template_builder,
                 trace_context={
                     "stage": "answer_query",
                     "persona": persona,

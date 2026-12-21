@@ -226,7 +226,7 @@ def test_question_without_section_never_touches_the_filesystem(monkeypatch):
 # ── default Q&A integration ───────────────────────────────────────────────
 
 
-def _run_chat(monkeypatch, tmp_path, question, *, resolve=None):
+def _run_chat(monkeypatch, tmp_path, question, *, resolve=None, relevant=None):
     from watchers.prompt_watcher import PromptWatcher
 
     llm = MagicMock()
@@ -234,7 +234,9 @@ def _run_chat(monkeypatch, tmp_path, question, *, resolve=None):
     llm.current_trace_ids.return_value = []
     llm.current_run_id.return_value = None
     rag = MagicMock()
-    rag.query_similar_notes.return_value = ["RAG-SIMILAR-NOTE"]
+    rag.query_similar_notes.return_value = (
+        relevant if relevant is not None else ["RAG-SIMILAR-NOTE"]
+    )
     resolve = resolve or MagicMock(return_value=[])
     monkeypatch.setattr("services.command_dispatcher._resolve_source_paths", resolve)
     out = tmp_path / "from_llm"
@@ -297,3 +299,91 @@ def test_chat_still_answers_when_section_lookup_fails(vault, monkeypatch, tmp_pa
 
     assert "WHOLE-DOC-TEXT" in context  # falls back to the plain link load
     assert "RAG-SIMILAR-NOTE" in context
+
+
+def test_locates_using_prepared_coordinates_after_removing_contents(vault):
+    from services.source_prep import prepare_source
+
+    archived = (
+        "## Contents\n\n"
+        + "Entry\n" * 50
+        + "\n## 1 Introduction\n\nIntro text.\n\n"
+        + "## 2 Evidence\n\nThe requested evidence.\n"
+    )
+    (vault["raw"] / f"{DOC}.md").write_text(archived, encoding="utf-8")
+    prepared, _ = prepare_source(archived)
+    for path in vault["folder"].glob("*.md"):
+        path.unlink()
+    boundary = prepared.index("## 2")
+    for n, (start, end) in enumerate(((0, boundary), (boundary, len(prepared))), start=1):
+        _write_part(vault["folder"], n, start, end, [])
+        path = vault["folder"] / f"{DOC} (Part {n}).md"
+        text = path.read_text(encoding="utf-8")
+        lines = (
+            f"source_start_line: {prepared.count(chr(10), 0, start) + 1}\n"
+            f"source_end_line: {prepared.count(chr(10), 0, end) + 1}\n"
+        )
+        path.write_text(text.replace("section_path:", lines + "section_path:", 1), encoding="utf-8")
+
+    assert _parts(f"[[{DOC}]] §2") == ([2], 1)
+
+
+def test_unreadable_located_part_allows_whole_document_fallback(vault, monkeypatch):
+    from pathlib import Path
+
+    from services.command_dispatcher import load_section_sources
+
+    part = section_locator.SectionPart(
+        f"{DOC} (Part 2)", vault["folder"] / "vanished.md", 2, "2.1", "The Theorem"
+    )
+    monkeypatch.setattr(
+        "services.command_dispatcher.locate_section_parts", lambda *args: ([part], 1)
+    )
+    original_read = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path == part.path:
+            raise PermissionError("injected read failure")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    sources, located_docs = load_section_sources(f"[[{DOC}]] §2.1", [DOC])
+
+    assert located_docs == set()
+    assert "1 個 Part 無法讀取" in sources[0]
+
+
+def test_chat_caps_oversized_retrieval_snippet_after_section_sources(vault, monkeypatch, tmp_path):
+    snippet = "### [來自筆記: Oversized]\n" + "x" * 25_000 + "LATE-TEXT"
+    context, _ = _run_chat(
+        monkeypatch,
+        tmp_path,
+        f"[[{DOC}]] 的 §2.1",
+        relevant=[snippet, "NEXT-RESULT"],
+    )
+
+    assert context.index("PART-2-TEXT") < context.index("Oversized")
+    assert snippet[:20_000] in context and snippet[:20_001] not in context
+    assert "LATE-TEXT" not in context
+    assert "此檢索片段僅提供開頭" in context
+    assert "NEXT-RESULT" in context
+
+
+def test_chat_preserves_both_linked_sources_when_they_fill_the_context_budget(
+    monkeypatch, tmp_path
+):
+    first, second = tmp_path / "First.md", tmp_path / "Second.md"
+    first.write_text("a" * 20_000, encoding="utf-8")
+    second.write_text("b" * 20_000, encoding="utf-8")
+    resolve = MagicMock(side_effect=[[(first, "direct")], [(second, "direct")]])
+    context, _ = _run_chat(
+        monkeypatch,
+        tmp_path,
+        "比較 [[First]] 和 [[Second]]",
+        resolve=resolve,
+        relevant=["SUPPLEMENTAL RESULT"],
+    )
+
+    assert first.read_text(encoding="utf-8") in context
+    assert second.read_text(encoding="utf-8") in context
+    assert "SUPPLEMENTAL RESULT" not in context

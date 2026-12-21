@@ -12,9 +12,10 @@ Parts by hand. This module does that lookup deterministically:
    otherwise a document title written in the question) and returns the Parts
    that hold the section.
 
-Each Part records the raw-source character span it was cut from
-(``source_start_char``/``source_end_char``), and the archived raw source keeps
-the original Markdown headings. A section's span runs from its heading to the
+Each Part records its character span in the text passed to the splitter
+(``source_start_char``/``source_end_char``). Recorded line numbers help distinguish
+legacy offsets in archived text from offsets after source preparation.
+A section's span runs from its heading to the
 next heading of the same or higher level, and the Parts overlapping that span
 are exactly the Parts holding it — including a short section that starts and
 ends inside one Part. When the raw source or the spans are unavailable, fall
@@ -28,11 +29,13 @@ from __future__ import annotations
 
 import logging
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 
 from core.config import PAGES_DIR, RAW_CONSOLIDATE_DIR, settings
 from core.parser import parse_markdown_metadata
+from services.source_prep import prepare_source
 
 # A section label is a number path ("2", "2.1", "3.2.1") or an appendix
 # letter with an optional number path ("a", "a.1").
@@ -77,6 +80,7 @@ class SectionPart:
     part: int
     label: str  # the requested label this Part matched, e.g. "2.1"
     heading: str  # the heading text that matched
+    approximate: bool = False
 
 
 def _norm_label(label: str) -> str:
@@ -190,6 +194,19 @@ def _char_span(meta: dict) -> tuple[int, int] | None:
     return (start, end) if end > start >= 0 else None
 
 
+def _matches_source_coordinates(text: str, parts: list[tuple[int, Path, dict]]) -> bool:
+    newlines = [match.start() for match in re.finditer("\n", text)]
+    for _, _, meta in parts:
+        span = _char_span(meta)
+        if span is None or span[1] > len(text):
+            return False
+        for offset, key in zip(span, ("source_start_line", "source_end_line")):
+            line = meta.get(key)
+            if line is not None and line != bisect_left(newlines, offset) + 1:
+                return False
+    return True
+
+
 def _locate_by_raw_spans(
     folder: Path, parts: list[tuple[int, Path, dict]], labels: list[str], raw_dir: Path
 ) -> list[SectionPart] | None:
@@ -200,6 +217,11 @@ def _locate_by_raw_spans(
         raw_text = raw_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    if not _matches_source_coordinates(raw_text, parts):
+        prepared, _ = prepare_source(raw_text)
+        if prepared == raw_text or not _matches_source_coordinates(prepared, parts):
+            return None
+        raw_text = prepared
     spans = _section_spans(raw_text, labels)
     if not spans:
         return None
@@ -230,7 +252,9 @@ def _locate_by_section_path(
                 continue
             hit = next((lab for lab in labels if _label_covers(lab, candidate)), None)
             if hit:
-                found.append(SectionPart(md.stem, md, n, hit, str(heading).strip()))
+                found.append(
+                    SectionPart(md.stem, md, n, hit, str(heading).strip(), approximate=True)
+                )
                 break
     return found
 

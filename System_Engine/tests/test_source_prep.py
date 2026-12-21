@@ -132,3 +132,10 @@ class TestFlattenLineNumberTables:
         out, info = flatten_linenumber_tables(doc)
         assert out == doc
         assert info == []
+
+
+def test_number_like_unicode_table_cells_do_not_break_source_preparation():
+    doc = "| ₀ | alpha |\n| ₁ | beta |\n| ₂ | gamma |\n"
+    result, changes = flatten_linenumber_tables(doc)
+    assert result == doc
+    assert not changes

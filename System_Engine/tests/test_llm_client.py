@@ -486,14 +486,42 @@ class TestAnswerQuery:
         client._build_system_prompt = _no_builder
         client._load_project_identity = lambda: "IDENTITY"
         client._get_lang_hint = lambda: "English"
-        client._complete_text = lambda system_prompt, user_msg, **kw: "plain answer"
+
+        def complete(system_prompt, user_msg, **kwargs):
+            assert "in the language explicitly requested by the user" in system_prompt
+            assert "If the user does not specify an answer language, use English." in system_prompt
+            assert "full document title and Part number" in system_prompt
+            assert "same person, relationship, or claim" in system_prompt
+            assert "quotation marks for verbatim excerpts" in system_prompt
+            assert "請用繁體中文回答" in user_msg
+            return "plain answer"
+
+        client._complete_text = complete
 
         text = client.answer_query(
-            query_content="what is ling-ling?",
+            query_content="what is ling-ling? 請用繁體中文回答",
             wiki_context="",
             forced_template="none",
         )
         assert text == "plain answer"
+
+    def test_plain_qa_reports_truncated_reasoning_as_failure(self, tmp_path):
+        client = LLMClient.__new__(LLMClient)
+        client.provider = "ollama"
+        client.model = "fake-model"
+        client.trace_store = TraceStore(tmp_path / "trace.sqlite")
+        client._load_project_identity = lambda: "IDENTITY"
+        client._get_lang_hint = lambda: "English"
+
+        def provider(*args, retry_meta, **kwargs):
+            retry_meta.update(response_channel="reasoning", finish_reason="length")
+            return "unfinished draft", 10, 5, 15
+
+        client._complete_provider_text_with_retry = provider
+
+        answer = client.answer_query("Compare these documents", "source material")
+        assert "未能完成回答" in answer
+        assert "unfinished draft" not in answer
 
 
 # ── LLM tracing ─────────────────────────────────────────────────────
