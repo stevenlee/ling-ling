@@ -808,6 +808,104 @@ class TestGenerateStructured:
         assert client.generate_structured("Tag this note.", self._SCHEMA) == {}
 
 
+class TestTruncatedReasoningRejected:
+    """A length cut mid-reasoning is an unfinished draft, never an answer."""
+
+    DRAFT = "*   Input: 11 structured part digests.\n    *   Goal: write the synthesis"
+
+    @staticmethod
+    def _client(tmp_path, replies, calls):
+        client = LLMClient.__new__(LLMClient)
+        client.provider = "ollama"
+        client.model = "fake-model"
+        client.trace_store = TraceStore(tmp_path / "trace.sqlite")
+        client._get_lang_hint = lambda: "English"
+        client._build_system_prompt = lambda *a, **k: ("SYS", {})
+        client.format_digest_for_prompt = lambda d: str(d)
+        replies = list(replies)
+
+        def provider(system_prompt, user_msg, temperature, max_tokens, *, retry_meta, **kw):
+            channel, finish, text = replies.pop(0)
+            calls.append(temperature)
+            retry_meta.update(response_channel=channel, finish_reason=finish)
+            return text, 10, 5, 15
+
+        client._complete_provider_text_with_retry = provider
+        return client
+
+    @staticmethod
+    def _trace(tmp_path, stage):
+        import sqlite3
+
+        with sqlite3.connect(tmp_path / "trace.sqlite") as db:
+            return db.execute(
+                "SELECT status, json_extract(metadata_json, '$.finish_reason') "
+                "FROM llm_calls WHERE stage = ? ORDER BY ts",
+                (stage,),
+            ).fetchall()
+
+    def test_critique_rerolls_past_a_truncated_draft(self, tmp_path):
+        calls = []
+        client = self._client(
+            tmp_path,
+            [("reasoning", "length", self.DRAFT), ("content", "stop", "Verdict: keep")],
+            calls,
+        )
+
+        assert client.critique_text("candidate", "sources") == "Verdict: keep"
+        assert calls == [0.1, 0.4]
+        assert self._trace(tmp_path, "critique_text") == [
+            ("failed", "length"),
+            ("succeeded", "stop"),
+        ]
+
+    def test_critique_exhausted_by_truncation_is_an_incomplete_review(self, tmp_path):
+        from services.ingest.critique_loop import SynthesisCritiqueLoop
+
+        calls = []
+        client = self._client(tmp_path, [("reasoning", "length", self.DRAFT)] * 3, calls)
+
+        result = SynthesisCritiqueLoop(client).critique_result(
+            "Doc", "synthesis body", [{"part": 1}], enabled=True
+        )
+
+        assert len(calls) == 3
+        assert result["critique_status"] == "error"
+        assert result["verdict"] is None
+        assert "Input:" not in result["section"]
+
+    def test_critique_keeps_a_finished_reasoning_channel_answer(self, tmp_path):
+        calls = []
+        client = self._client(tmp_path, [("reasoning", "stop", "Verdict: revise")], calls)
+
+        assert client.critique_text("candidate", "sources") == "Verdict: revise"
+        assert len(calls) == 1
+
+    def test_synthesis_rerolls_past_a_truncated_draft(self, tmp_path):
+        calls = []
+        client = self._client(
+            tmp_path,
+            [("reasoning", "length", self.DRAFT), ("content", "stop", "## Synthesis\n\nbody")],
+            calls,
+        )
+
+        text = client.generate_synthesis("Doc", [{"part": 1}], "")
+
+        assert text == "## Synthesis\n\nbody"
+        assert calls == [0.25, 0.4]
+
+    def test_synthesis_cut_twice_fails_without_the_draft(self, tmp_path):
+        calls = []
+        client = self._client(tmp_path, [("reasoning", "length", self.DRAFT)] * 2, calls)
+
+        text = client.generate_synthesis("Doc", [{"part": 1}], "")
+
+        assert len(calls) == 2
+        assert text.startswith("Synthesis failed:")
+        assert "Input:" not in text
+        assert self._trace(tmp_path, "generate_synthesis") == [("failed", "length")] * 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 

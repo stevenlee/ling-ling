@@ -54,6 +54,15 @@ class JSONCompletionParseError(ValueError):
     """A completion returned content, but bounded JSON parsing did not succeed."""
 
 
+class TruncatedReasoningError(ValueError):
+    """The model hit the length cap while still reasoning, so it never answered.
+
+    The transport falls back to the reasoning channel when content is empty;
+    after a length cut that fallback is an unfinished draft, not an answer.
+    Callers that opt in via ``reject_truncated_reasoning`` get this instead.
+    """
+
+
 # ─── Constants ────────────────────────────────────────────────────────
 
 # User-message field labels, keyed by the localized-content suffix (".zh"/".ja")
@@ -183,7 +192,9 @@ class LLMClient:
                 and retry_meta.get("response_channel") == "reasoning"
                 and retry_meta.get("finish_reason") == "length"
             ):
-                raise ValueError("模型輸出達到長度上限，未能完成回答。請縮小問題或減少來源。")
+                raise TruncatedReasoningError(
+                    "模型輸出達到長度上限，未能完成回答。請縮小問題或減少來源。"
+                )
 
             try:
                 metadata = {
@@ -1037,25 +1048,45 @@ class LLMClient:
             operation="synthesize",
         )
 
-        try:
-            return self._strip_accidental_frontmatter(
-                self._complete_text(
-                    system_prompt,
-                    prompt,
-                    temperature=0.25,
-                    max_tokens=settings.MAX_OUTPUT,
-                    trace_context={
-                        "stage": "generate_synthesis",
-                        "persona": resolved_persona,
-                        "operation": "synthesize",
-                        "template": template or settings.USE_TEMPLATE or "wiki-note",
-                        "metadata": {
-                            "title": title,
-                            "part_count": len(part_digests),
-                            "capability_resolution": cap_resolution,
+        # A runaway reasoning loop can hit the length cap before any answer;
+        # the reasoning-channel fallback would then publish the unfinished
+        # draft ("*   Input: ... *   Goal: ...") as the synthesis. Reject it and
+        # re-roll once, hotter, to leave the loop. A second cut surfaces as
+        # the usual "Synthesis failed: ..." text.
+        def _attempt(attempt: int) -> str:
+            try:
+                return self._strip_accidental_frontmatter(
+                    self._complete_text(
+                        system_prompt,
+                        prompt,
+                        temperature=0.25 if attempt == 1 else 0.4,
+                        max_tokens=settings.MAX_OUTPUT,
+                        reject_truncated_reasoning=True,
+                        trace_context={
+                            "stage": "generate_synthesis",
+                            "persona": resolved_persona,
+                            "operation": "synthesize",
+                            "template": template or settings.USE_TEMPLATE or "wiki-note",
+                            "metadata": {
+                                "title": title,
+                                "part_count": len(part_digests),
+                                "capability_resolution": cap_resolution,
+                                "content_attempt": attempt,
+                            },
                         },
-                    },
+                    )
                 )
+            except TruncatedReasoningError:
+                logging.warning(
+                    f"Synthesis for {title} cut off while reasoning (attempt {attempt})"
+                )
+                if attempt >= 2:
+                    raise
+                return ""
+
+        try:
+            return reroll(
+                _attempt, lambda text: bool(text and text.strip()), attempts=2, fallback=""
             )
         except Exception as e:
             logging.error(f"Synthesis failed for {title}: {e}")
@@ -1094,13 +1125,20 @@ class LLMClient:
         # treated as "critique off" downstream — the synthesis shipped UNGATED
         # (2/14 in the 2026-07-24 obs window). Reroll: attempt 1 stays at the
         # deterministic base temperature, retries run hotter to shake the dice.
+        # A length cut mid-reasoning used to slip through here: the
+        # reasoning-channel fallback is non-empty, so the unfinished draft was
+        # accepted as the critique on attempt 1 and its verdict was
+        # unparseable (14/26 critique calls, 2026-12-07..21). Treat it as an
+        # empty attempt so the re-roll runs; exhausting it leaves "" and the
+        # critique gate records an incomplete review.
         def _attempt(attempt: int) -> str:
-            return self._strip_accidental_frontmatter(
-                self._complete_text(
+            try:
+                raw = self._complete_text(
                     system_prompt,
                     prompt,
                     temperature=0.1 if attempt == 1 else 0.4,
                     max_tokens=settings.MAX_OUTPUT,
+                    reject_truncated_reasoning=True,
                     trace_context={
                         "stage": "critique_text",
                         "persona": "none",
@@ -1113,7 +1151,10 @@ class LLMClient:
                         },
                     },
                 )
-            )
+            except TruncatedReasoningError:
+                logging.warning(f"Critique cut off while reasoning (attempt {attempt})")
+                return ""
+            return self._strip_accidental_frontmatter(raw)
 
         try:
             return reroll(
