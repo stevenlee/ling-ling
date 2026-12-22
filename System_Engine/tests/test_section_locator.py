@@ -404,3 +404,56 @@ def test_chat_keeps_retrieval_when_linked_sources_are_only_openings(monkeypatch,
 
     assert "LATE-PASSAGE-A" in context and "LATE-PASSAGE-B" in context
     assert len(context) < 40_000 + 16_000 + 1_000  # still bounded
+
+
+def _record_lines(vault, n, *, shift=0):
+    """Add recorded line numbers to a Part, optionally from another version."""
+    path = vault["folder"] / f"{DOC} (Part {n}).md"
+    start, end, _ = _BOUNDS[n - 1]
+    lines = (
+        f"source_start_line: {RAW.count(chr(10), 0, start) + 1 + shift}\n"
+        f"source_end_line: {RAW.count(chr(10), 0, end) + 1 + shift}\n"
+    )
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("section_path:", lines + "section_path:", 1), encoding="utf-8")
+
+
+def test_one_mismatched_part_does_not_disable_raw_lookup(vault):
+    for n in range(1, len(_BOUNDS) + 1):
+        _record_lines(vault, n, shift=2 if n == 1 else 0)
+
+    # §2.2 sits inside Part 4 and is absent from every section_path.
+    parts, total = locate_section_parts(f"[[{DOC}]] §2.2", [])
+    assert [p.part for p in parts] == [4] and total == 1
+    assert not parts[0].approximate
+
+
+def test_mismatched_part_fills_a_gap_as_approximate(vault):
+    for n in range(1, len(_BOUNDS) + 1):
+        _record_lines(vault, n, shift=2 if n == 4 else 0)
+
+    parts, total = locate_section_parts(f"[[{DOC}]] §2.2", [])
+    assert [p.part for p in parts] == [4] and total == 1
+    assert parts[0].approximate
+
+
+def test_leftover_part_from_an_older_ingest_is_not_matched_by_offset(vault):
+    for n in range(1, len(_BOUNDS) + 1):
+        _record_lines(vault, n)
+    start, end = _BOUNDS[3][:2]
+    _write_part(vault["folder"], 8, start, end, ["Unrelated"])
+    path = vault["folder"] / f"{DOC} (Part 8).md"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace("section_path:", "source_start_line: 999\nsection_path:", 1), encoding="utf-8"
+    )
+
+    assert _parts(f"[[{DOC}]] §2.2") == ([4], 1)
+
+
+def test_mostly_mismatched_parts_still_fall_back_to_section_path(vault):
+    for n in range(1, len(_BOUNDS) + 1):
+        _record_lines(vault, n, shift=2 if n <= 4 else 0)
+
+    parts, _ = locate_section_parts(f"[[{DOC}]] §2.1", [])
+    assert parts and all(p.approximate for p in parts)

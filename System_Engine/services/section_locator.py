@@ -194,17 +194,20 @@ def _char_span(meta: dict) -> tuple[int, int] | None:
     return (start, end) if end > start >= 0 else None
 
 
-def _matches_source_coordinates(text: str, parts: list[tuple[int, Path, dict]]) -> bool:
+def _parts_matching_coordinates(text: str, parts: list[tuple[int, Path, dict]]) -> set[Path]:
+    """Pages whose recorded span and line numbers agree with ``text``."""
     newlines = [match.start() for match in re.finditer("\n", text)]
-    for _, _, meta in parts:
+
+    def agrees(meta: dict) -> bool:
         span = _char_span(meta)
         if span is None or span[1] > len(text):
             return False
-        for offset, key in zip(span, ("source_start_line", "source_end_line")):
-            line = meta.get(key)
-            if line is not None and line != bisect_left(newlines, offset) + 1:
-                return False
-    return True
+        return all(
+            meta.get(key) is None or meta[key] == bisect_left(newlines, offset) + 1
+            for offset, key in zip(span, ("source_start_line", "source_end_line"))
+        )
+
+    return {path for _, path, meta in parts if agrees(meta)}
 
 
 def _locate_by_raw_spans(
@@ -217,25 +220,40 @@ def _locate_by_raw_spans(
         raw_text = raw_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    if not _matches_source_coordinates(raw_text, parts):
+    matching = _parts_matching_coordinates(raw_text, parts)
+    if len(matching) < len(parts):
         prepared, _ = prepare_source(raw_text)
-        if prepared == raw_text or not _matches_source_coordinates(prepared, parts):
-            return None
-        raw_text = prepared
+        if prepared != raw_text:
+            in_prepared = _parts_matching_coordinates(prepared, parts)
+            if len(in_prepared) > len(matching):
+                raw_text, matching = prepared, in_prepared
+    # A few Parts left from an earlier ingest must not hide the rest, but
+    # without a majority the text is not the one these Parts were cut from.
+    if len(matching) * 2 <= len(parts):
+        return None
     spans = _section_spans(raw_text, labels)
     if not spans:
         return None
-    part_spans = [(n, md, _char_span(meta)) for n, md, meta in parts]
-    if any(span is None for _, _, span in part_spans):
-        return None
+    covered = [
+        span for _, md, meta in parts if md in matching and (span := _char_span(meta)) is not None
+    ]
 
     found: list[SectionPart] = []
-    for n, md, span in part_spans:
-        assert span is not None  # guarded above; narrows the type for mypy
-        p_start, p_end = span
+    for n, md, meta in parts:
+        exact = md in matching
+        span = _char_span(meta)
+        if not exact:
+            # The offsets are from another version of the source. Use them only
+            # to fill a gap no matching Part covers; otherwise the page is a
+            # leftover duplicate and its own section_path decides.
+            middle = sum(span) // 2 if span else -1
+            if span is None or any(start <= middle < end for start, end in covered):
+                found.extend(_locate_by_section_path([(n, md, meta)], labels))
+                continue
+        assert span is not None  # matching Parts always have one; for mypy
         for s_start, s_end, label, heading in spans:
-            if p_start < s_end and p_end > s_start:
-                found.append(SectionPart(md.stem, md, n, label, heading))
+            if span[0] < s_end and span[1] > s_start:
+                found.append(SectionPart(md.stem, md, n, label, heading, approximate=not exact))
                 break
     return found
 
