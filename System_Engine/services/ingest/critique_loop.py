@@ -12,6 +12,7 @@ import logging
 import re
 
 from core.parsing.markdown_quality import run_markdown_quality_checks
+from services.ingest.digest_batches import fit_digests
 from services.ingest.digest_format import format_digest_appendix  # noqa: F401  (re-export convenience)
 
 CRITIQUE_HEADER = "## 🔍 Quality Critique"
@@ -122,8 +123,10 @@ class SynthesisCritiqueLoop:
         model).
 
         Returns {"text", "fixes", "section", "verdict", "attempts",
-        "verdict_history"}.
+        "verdict_history", "synthesis_batches"}.
         """
+        # Condensed once, so every attempt and its critique share one source.
+        part_digests, batches = fit_digests(self.llm, base_title, part_digests)
 
         def attempt(feedback: str | None) -> dict:
             # Pass critique_feedback only when set, so doubles of the LLM
@@ -172,6 +175,7 @@ class SynthesisCritiqueLoop:
                 )
 
         current["attempts"] = attempts
+        current["synthesis_batches"] = batches
         current["verdict_history"] = history
         current["critique_status_history"] = status_history
         current["critique_error_history"] = error_history

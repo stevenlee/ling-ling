@@ -47,6 +47,7 @@ from services.evidence_audit import text_hash
 from services.capability_manager import CapabilityManager
 from services.trace_store import TraceStore, elapsed_ms
 from services.ingest.entity_quality import assess_entity_body
+from services.llm.context_budget import InputTooLongError, exceeds_context
 from services.llm.request_gate import PriorityRequestGate
 
 
@@ -159,6 +160,7 @@ class LLMClient:
         reasoning_effort: str | None = None,
         trace_context: dict | None = None,
         reject_truncated_reasoning: bool = False,
+        reject_oversized_input: bool = False,
     ) -> str:
         temperature = settings.CREATIVITY if temperature is None else temperature
         max_tokens = settings.MAX_OUTPUT if max_tokens is None else max_tokens
@@ -175,6 +177,17 @@ class LLMClient:
         }
 
         try:
+            if exceeds_context(self.provider, system_prompt, user_msg):
+                # Ollama would drop the older half without an error.
+                retry_meta["input_over_context"] = True
+                if reject_oversized_input:
+                    raise InputTooLongError(
+                        "輸入內容超過模型可讀取的長度，部分內容會遺失，已停止。"
+                    )
+                logging.warning(
+                    f"LLM input for {stage or 'an unnamed stage'} probably exceeds the model "
+                    "context; part of it may be ignored."
+                )
             text, prompt_tokens, completion_tokens, total_tokens = (
                 self._complete_provider_text_with_retry(
                     system_prompt,
@@ -1005,6 +1018,62 @@ class LLMClient:
             f"{digest_value_to_text(digest.get('handoff', '')) or '(none)'}\n"
         )
 
+    def condense_digests(
+        self,
+        title: str,
+        digest_text: str,
+        *,
+        first_part: int,
+        last_part: int,
+        target_tokens: int,
+        attempt: int = 1,
+    ) -> str:
+        """Condense the digests of consecutive Parts for a later synthesis.
+
+        Raises on failure: the caller (services/ingest/digest_batches.py) owns
+        the retry and a fallback that needs no model.
+        """
+        system_prompt = (
+            "You condense structured digests of consecutive parts of one long document. "
+            "Another pass will write the summary of the whole document from your notes, "
+            "without seeing these digests.\n"
+            "- Use only what the digests state. Do not add knowledge or evaluate the text.\n"
+            "- Keep the main claims, concrete names, results, numbers and definitions, "
+            "disagreements, and how the argument moves from part to part.\n"
+            "- Write bullet points in document order. End each with its source, as "
+            "(Part 12) or (Parts 12-15).\n"
+            "- Account for every part: group minor ones, such as an index or exercises, "
+            "in one short bullet.\n"
+            "- Output the bullets only: no introduction, headings or conclusion."
+        )
+        user_msg = (
+            f'Document: "{title}", Parts {first_part}-{last_part}\n\n{digest_text}\n\n'
+            f"Task:\nCondense Parts {first_part}-{last_part} in {self._get_lang_hint()}, "
+            f"in at most {target_tokens} characters.\n"
+        )
+        return self._strip_accidental_frontmatter(
+            self._complete_text(
+                system_prompt,
+                user_msg,
+                temperature=0.2 if attempt == 1 else 0.4,
+                max_tokens=min(8192, settings.MAX_OUTPUT),
+                reject_truncated_reasoning=True,
+                reject_oversized_input=True,
+                trace_context={
+                    "stage": "condense_digests",
+                    "persona": "none",
+                    "operation": "synthesize",
+                    "template": "none",
+                    "metadata": {
+                        "title": title,
+                        "first_part": first_part,
+                        "last_part": last_part,
+                        "content_attempt": attempt,
+                    },
+                },
+            )
+        )
+
     def generate_synthesis(
         self,
         title: str,
@@ -1062,6 +1131,7 @@ class LLMClient:
                         temperature=0.25 if attempt == 1 else 0.4,
                         max_tokens=settings.MAX_OUTPUT,
                         reject_truncated_reasoning=True,
+                        reject_oversized_input=True,
                         trace_context={
                             "stage": "generate_synthesis",
                             "persona": resolved_persona,
@@ -1139,6 +1209,7 @@ class LLMClient:
                     temperature=0.1 if attempt == 1 else 0.4,
                     max_tokens=settings.MAX_OUTPUT,
                     reject_truncated_reasoning=True,
+                    reject_oversized_input=True,
                     trace_context={
                         "stage": "critique_text",
                         "persona": "none",

@@ -1264,6 +1264,8 @@ class IngestionPipeline:
             "quality_checker": "deterministic-markdown-v1",
             "critique_status": critique_status,
         }
+        if outcome.get("synthesis_batches"):
+            final_meta["synthesis_batches"] = outcome["synthesis_batches"]
         if outcome.get("critique_error"):
             final_meta["critique_error"] = outcome["critique_error"]
         if outcome.get("critique_status_history"):
