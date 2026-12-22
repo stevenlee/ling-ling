@@ -25,6 +25,8 @@ from core.runtime_identity import runtime_identity
 from core.ui import ui
 from maintenance.retrieval_bench import run_retrieval_bench
 
+_TAG_RETRY_SECONDS = 24 * 3600  # wait before retrying a note that stayed untagged
+
 
 @dataclass
 class MaintenanceResult:
@@ -266,6 +268,10 @@ class MaintenanceScheduler(threading.Thread):
             result = run_evidence_traceback(self.llm, self.rag)
             return MaintenanceResult(result.status, result.summary)
 
+        # path → (mtime after the attempt, attempt time). A note that is still
+        # untagged after an attempt would otherwise be re-picked every hour.
+        tag_attempts: dict[Path, tuple[float, float]] = {}
+
         def tag_optimizer() -> MaintenanceResult:
             from services.tag_optimizer import TagOptimizer
             from core.config import PAGES_DIR, NOTES_DIR
@@ -274,6 +280,7 @@ class MaintenanceScheduler(threading.Thread):
             optimizer = TagOptimizer(self.llm)
 
             processed = 0
+            deferred = 0
             for directory in [PAGES_DIR, NOTES_DIR]:
                 if directory.exists():
                     for filepath in directory.rglob("*.md"):
@@ -284,11 +291,30 @@ class MaintenanceScheduler(threading.Thread):
                         fm = parse_markdown_metadata(content) or {}
                         tags = fm.get("tags")
                         if not tags:
-                            success = optimizer.generate_and_optimize(filepath)
+                            try:
+                                previous = tag_attempts.get(filepath)
+                                if (
+                                    previous is not None
+                                    and previous[0] == filepath.stat().st_mtime
+                                    and time.monotonic() - previous[1] < _TAG_RETRY_SECONDS
+                                ):
+                                    deferred += 1
+                                    continue
+                                success = optimizer.generate_and_optimize(filepath)
+                                tag_attempts[filepath] = (
+                                    filepath.stat().st_mtime,
+                                    time.monotonic(),
+                                )
+                            except OSError as e:
+                                logging.warning(f"Tag optimizer: {filepath.name} vanished: {e}")
+                                continue
                             if success:
                                 processed += 1
 
-            return MaintenanceResult("succeeded", f"Auto-tagged {processed} unprocessed notes.")
+            summary = f"Auto-tagged {processed} unprocessed notes."
+            if deferred:
+                summary += f" Deferred {deferred} after an earlier attempt left them untagged."
+            return MaintenanceResult("succeeded", summary)
 
         return [
             MaintenanceTask(

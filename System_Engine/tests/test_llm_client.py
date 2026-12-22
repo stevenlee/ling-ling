@@ -798,7 +798,9 @@ class TestGenerateStructured:
         result = client.generate_structured("Tag this note.", self._SCHEMA)
 
         assert result == {"tags": ["topology"]}
-        assert calls and all(call["max_tokens"] is None for call in calls)
+        # Finished replies take ~1,000 tokens; the full 16K cap would let one
+        # runaway loop hold the GPU for minutes, twice per note.
+        assert calls and all(2000 <= call["max_tokens"] <= 4096 for call in calls)
 
     def test_reasoning_cut_off_before_json_returns_empty(self, monkeypatch):
         truncated = "*   Document Title: Example (Synthesis)\n    *   Content Summary: The doc"

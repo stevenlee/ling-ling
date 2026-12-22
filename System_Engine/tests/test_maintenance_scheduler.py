@@ -271,3 +271,44 @@ def test_failed_result_is_failed_in_trace_and_state_and_releases_lock(tmp_path):
     # Daily failures remain bounded; they are eligible again tomorrow.
     assert scheduler.run_due_once(now + timedelta(hours=1)) == []
     assert scheduler.run_due_once(now + timedelta(days=1)) == [task.name]
+
+
+def test_tag_optimizer_defers_a_note_that_stayed_untagged(tmp_path, monkeypatch):
+    import os
+
+    pages, notes = tmp_path / "pages", tmp_path / "Notes"
+    pages.mkdir()
+    notes.mkdir()
+    stuck = pages / "Stuck.md"
+    stuck.write_text("Body only.\n", encoding="utf-8")
+    monkeypatch.setattr("core.config.PAGES_DIR", pages)
+    monkeypatch.setattr("core.config.NOTES_DIR", notes)
+    calls = []
+
+    class Optimizer:
+        def __init__(self, llm):
+            pass
+
+        def generate_and_optimize(self, filepath):
+            calls.append(filepath.name)
+            return False
+
+    monkeypatch.setattr("services.tag_optimizer.TagOptimizer", Optimizer)
+    clock = [1000.0]
+    monkeypatch.setattr("watchers.maintenance_scheduler.time.monotonic", lambda: clock[0])
+    scheduler = MaintenanceScheduler(
+        tmp_path, FakeLLM(), rag=None, state_file=tmp_path / "state.json", enabled=True
+    )
+    action = next(t for t in scheduler.tasks if t.name == "tag_optimizer_hourly").action
+
+    assert action().summary == "Auto-tagged 0 unprocessed notes."
+    assert "Deferred 1" in action().summary
+    assert calls == ["Stuck.md"]
+
+    # Editing the note, or waiting a day, makes it eligible again.
+    os.utime(stuck, (1, 1))
+    action()
+    assert len(calls) == 2
+    clock[0] += 24 * 3600
+    action()
+    assert len(calls) == 3

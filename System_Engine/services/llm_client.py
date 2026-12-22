@@ -1596,9 +1596,10 @@ class LLMClient:
                 # Reasoning models (gemma4 via Ollama) count thinking tokens
                 # against max_tokens; a 1000 cap was spent entirely on
                 # reasoning, so every call ended at finish_reason=length with
-                # no JSON and tag_optimizer re-picked the same untagged note
-                # every hour. Same fix as extract_claims / part digest.
-                max_tokens=None,
+                # no JSON. Finished replies use about 1,000 tokens, so 4096
+                # leaves room to think while keeping a runaway reasoning loop
+                # to about a minute instead of the five the full cap allows.
+                max_tokens=4096,
                 trace_context={"stage": "generate_structured"},
             )
             return parsed if isinstance(parsed, dict) else {}

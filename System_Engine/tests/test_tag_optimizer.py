@@ -40,3 +40,11 @@ def test_tag_optimizer_find_best_matches(tmp_path):
     assert "machine-learning" in final  # It gets added back as alias!
     assert "深度學習" in final
     assert "new-tag" in final
+
+
+def test_no_generated_tags_is_not_reported_as_success(tmp_path):
+    note = tmp_path / "Note.md"
+    note.write_text("Body only.\n", encoding="utf-8")
+
+    assert TagOptimizer(MockLLM([])).generate_and_optimize(note) is False
+    assert note.read_text(encoding="utf-8") == "Body only.\n"

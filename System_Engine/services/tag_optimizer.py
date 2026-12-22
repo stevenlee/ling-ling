@@ -81,6 +81,10 @@ class TagOptimizer:
             logging.error(f"TagOptimizer: LLM generation failed for {filepath}: {e}")
             generated_tags = []
 
+        if not existing_tags and not generated_tags:
+            logging.warning(f"TagOptimizer: No tags generated for {filepath.name}")
+            return False
+
         # Combine existing and generated tags
         combined_raw_tags = existing_tags + generated_tags
 
