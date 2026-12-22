@@ -109,11 +109,13 @@ _BRAIN_OPS = {
 _KB_OPS = {"kb_zip", "kb_unzip", "kb_reset"}
 _CHAT_RETRIEVED_SNIPPET_MAX_CHARS = 20_000
 _CHAT_SUPPLEMENTAL_CONTEXT_LIMIT = 40_000
-# Kept for retrieved snippets when a loaded source is only its opening: about
-# two retrieval chunks, so a comparison can still see one passage per document.
+# Share of that limit kept for retrieved snippets when a linked source is only
+# its opening: about two retrieval chunks. It must come out of the limit, not on
+# top of it: 56,000 mostly Chinese characters measured 35K tokens, and Ollama
+# silently drops half of an input over the 32K context, question included.
 _CHAT_RETRIEVAL_RESERVE = 16_000
+_CHAT_MIN_OPENING_CHARS = 2_000
 _LINKED_SOURCE_TRUNCATED = "\n\n<!-- truncated by PromptWatcher default Q&A -->"
-_SECTION_PART_TRUNCATED = "\n\n> 此 Part 僅提供開頭，內容可能不完整。"
 
 
 def _trigger_hit(token: str, text: str) -> bool:
@@ -164,6 +166,27 @@ def load_linked_sources(target_entities: list[str]) -> list[str]:
     return loaded_sources
 
 
+def make_room_for_retrieval(sources: list[str], needed: int) -> list[str]:
+    """Shorten truncated linked openings so ``needed`` characters stay free.
+
+    Only sources already cut to their opening are shortened, evenly; complete
+    sources and located Parts are what the user asked for and stay whole.
+    """
+    openings = [s for s in sources if s.endswith(_LINKED_SOURCE_TRUNCATED)]
+    if not openings or sum(map(len, sources)) + needed <= _CHAT_SUPPLEMENTAL_CONTEXT_LIMIT:
+        return sources
+    kept_whole = sum(map(len, sources)) - sum(map(len, openings))
+    share = (_CHAT_SUPPLEMENTAL_CONTEXT_LIMIT - needed - kept_whole) // len(openings)
+    share = max(share, _CHAT_MIN_OPENING_CHARS)
+
+    def shorten(source: str) -> str:
+        if not source.endswith(_LINKED_SOURCE_TRUNCATED) or len(source) <= share:
+            return source
+        return source[: share - len(_LINKED_SOURCE_TRUNCATED)].rstrip() + _LINKED_SOURCE_TRUNCATED
+
+    return [shorten(s) for s in sources]
+
+
 def load_section_sources(
     query_content: str, target_entities: list[str]
 ) -> tuple[list[str], set[str]]:
@@ -204,7 +227,7 @@ def load_section_sources(
             unreadable += 1
             continue
         if max_chars > 0 and len(text) > max_chars:
-            text = text[:max_chars].rstrip() + _SECTION_PART_TRUNCATED
+            text = text[:max_chars].rstrip() + "\n\n> 此 Part 僅提供開頭，內容可能不完整。"
         located_docs.add(part.path.parent.name)
         sources.append(
             f"## Source: {part.title}（章節定位：§{part.label}｜{part.heading}）\n\n{text}"
@@ -366,14 +389,13 @@ class CommandDispatcher:
         linked = [t for t in target_entities if t.split("|")[0].strip() not in located_docs]
         loaded_sources = load_linked_sources(linked) + section_sources
         relevant = self.rag.query_similar_notes(query_content, top_k=settings.SEARCH_DEPTH)
+        # A truncated source holds only its opening, so retrieval is the only
+        # way later passages reach the model.
+        loaded_sources = make_room_for_retrieval(
+            loaded_sources, min(_CHAT_RETRIEVAL_RESERVE, sum(map(len, relevant or [])))
+        )
         context_parts = loaded_sources
         remaining = _CHAT_SUPPLEMENTAL_CONTEXT_LIMIT - sum(map(len, loaded_sources))
-        # A truncated source holds only its opening, so retrieval is the only
-        # way later passages reach the model. Complete sources need no reserve.
-        if any(
-            s.endswith((_LINKED_SOURCE_TRUNCATED, _SECTION_PART_TRUNCATED)) for s in loaded_sources
-        ):
-            remaining = max(remaining, _CHAT_RETRIEVAL_RESERVE)
         for snippet in relevant or []:
             if remaining <= 0:
                 break

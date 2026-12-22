@@ -403,7 +403,31 @@ def test_chat_keeps_retrieval_when_linked_sources_are_only_openings(monkeypatch,
     )
 
     assert "LATE-PASSAGE-A" in context and "LATE-PASSAGE-B" in context
-    assert len(context) < 40_000 + 16_000 + 1_000  # still bounded
+    # The room comes out of the openings: adding it on top overflowed the
+    # model's context and dropped the question itself (2026-12-22, live).
+    assert len(context) < 40_000 + 1_000
+    assert abs(context.count("a" * 100) - context.count("b" * 100)) <= 1
+
+
+def test_openings_stay_full_when_there_is_nothing_to_retrieve():
+    from services.command_dispatcher import _LINKED_SOURCE_TRUNCATED, make_room_for_retrieval
+
+    opening = "a" * 20_000 + _LINKED_SOURCE_TRUNCATED
+    assert make_room_for_retrieval([opening], 0) == [opening]
+
+
+def test_making_room_never_shortens_complete_sources():
+    from services.command_dispatcher import _LINKED_SOURCE_TRUNCATED, make_room_for_retrieval
+
+    complete, opening = "c" * 20_000, "a" * 20_000 + _LINKED_SOURCE_TRUNCATED
+    kept, cut = make_room_for_retrieval([complete, opening], 16_000)
+    assert kept == complete
+    assert cut.endswith(_LINKED_SOURCE_TRUNCATED)
+    assert len(kept) + len(cut) + 16_000 <= 40_000
+
+    # Even with no room left, an opening keeps a readable minimum.
+    *_, tiny = make_room_for_retrieval([complete, complete, opening], 16_000)
+    assert 1_900 <= len(tiny) <= 2_000
 
 
 def _record_lines(vault, n, *, shift=0):
