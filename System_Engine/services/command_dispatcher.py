@@ -109,6 +109,11 @@ _BRAIN_OPS = {
 _KB_OPS = {"kb_zip", "kb_unzip", "kb_reset"}
 _CHAT_RETRIEVED_SNIPPET_MAX_CHARS = 20_000
 _CHAT_SUPPLEMENTAL_CONTEXT_LIMIT = 40_000
+# Kept for retrieved snippets when a loaded source is only its opening: about
+# two retrieval chunks, so a comparison can still see one passage per document.
+_CHAT_RETRIEVAL_RESERVE = 16_000
+_LINKED_SOURCE_TRUNCATED = "\n\n<!-- truncated by PromptWatcher default Q&A -->"
+_SECTION_PART_TRUNCATED = "\n\n> 此 Part 僅提供開頭，內容可能不完整。"
 
 
 def _trigger_hit(token: str, text: str) -> bool:
@@ -154,7 +159,7 @@ def load_linked_sources(target_entities: list[str]) -> list[str]:
 
         text = "\n\n".join(path.read_text(encoding="utf-8") for path, _ in resolved)
         if max_chars > 0 and len(text) > max_chars:
-            text = text[:max_chars].rstrip() + "\n\n<!-- truncated by PromptWatcher default Q&A -->"
+            text = text[:max_chars].rstrip() + _LINKED_SOURCE_TRUNCATED
         loaded_sources.append(f"## Source: {title}\n\n{text}")
     return loaded_sources
 
@@ -199,7 +204,7 @@ def load_section_sources(
             unreadable += 1
             continue
         if max_chars > 0 and len(text) > max_chars:
-            text = text[:max_chars].rstrip() + "\n\n> 此 Part 僅提供開頭，內容可能不完整。"
+            text = text[:max_chars].rstrip() + _SECTION_PART_TRUNCATED
         located_docs.add(part.path.parent.name)
         sources.append(
             f"## Source: {part.title}（章節定位：§{part.label}｜{part.heading}）\n\n{text}"
@@ -363,6 +368,12 @@ class CommandDispatcher:
         relevant = self.rag.query_similar_notes(query_content, top_k=settings.SEARCH_DEPTH)
         context_parts = loaded_sources
         remaining = _CHAT_SUPPLEMENTAL_CONTEXT_LIMIT - sum(map(len, loaded_sources))
+        # A truncated source holds only its opening, so retrieval is the only
+        # way later passages reach the model. Complete sources need no reserve.
+        if any(
+            s.endswith((_LINKED_SOURCE_TRUNCATED, _SECTION_PART_TRUNCATED)) for s in loaded_sources
+        ):
+            remaining = max(remaining, _CHAT_RETRIEVAL_RESERVE)
         for snippet in relevant or []:
             if remaining <= 0:
                 break

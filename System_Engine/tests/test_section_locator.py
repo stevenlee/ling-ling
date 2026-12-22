@@ -387,3 +387,20 @@ def test_chat_preserves_both_linked_sources_when_they_fill_the_context_budget(
     assert first.read_text(encoding="utf-8") in context
     assert second.read_text(encoding="utf-8") in context
     assert "SUPPLEMENTAL RESULT" not in context
+
+
+def test_chat_keeps_retrieval_when_linked_sources_are_only_openings(monkeypatch, tmp_path):
+    first, second = tmp_path / "First.md", tmp_path / "Second.md"
+    first.write_text("a" * 30_000, encoding="utf-8")
+    second.write_text("b" * 30_000, encoding="utf-8")
+    resolve = MagicMock(side_effect=[[(first, "direct")], [(second, "direct")]])
+    context, _ = _run_chat(
+        monkeypatch,
+        tmp_path,
+        "比較 [[First]] 和 [[Second]]",
+        resolve=resolve,
+        relevant=["LATE-PASSAGE-A" + "x" * 8_000, "LATE-PASSAGE-B", "z" * 50_000],
+    )
+
+    assert "LATE-PASSAGE-A" in context and "LATE-PASSAGE-B" in context
+    assert len(context) < 40_000 + 16_000 + 1_000  # still bounded
