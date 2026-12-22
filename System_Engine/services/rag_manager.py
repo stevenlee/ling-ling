@@ -353,6 +353,7 @@ class RAGManager:
         diversity: float = 0.0,
         rerank: bool | None = None,
         hybrid: bool | None = None,
+        sources: list[str] | None = None,
     ) -> list[str]:
         """Search for most relevant chunks. Returns markdown formatted strings."""
         try:
@@ -364,6 +365,7 @@ class RAGManager:
                 diversity=diversity,
                 rerank=rerank,
                 hybrid=hybrid,
+                sources=sources,
             )
             context_pieces = []
             for item in results:
@@ -390,6 +392,7 @@ class RAGManager:
         cross_lingual: bool | None = None,
         extra_queries: list[str] | None = None,
         raise_on_error: bool = False,
+        sources: list[str] | None = None,
     ) -> list[dict]:
         """Query RAG returning structured dict lists.
 
@@ -400,6 +403,8 @@ class RAGManager:
         Each stage is independently togglable; the ``None`` defaults respect
         the corresponding ``*_ENABLED`` env.
 
+        - ``sources``: only search chunks of these files (exact file names as
+          on disk), e.g. the Parts of one document.
         - ``raise_on_error``: propagate retrieval failures after tracing them,
           so strict maintenance callers can distinguish an outage from no hits.
         - ``diversity`` (0.0–1.0): MMR weight. 0 = relevance-only.
@@ -426,7 +431,11 @@ class RAGManager:
                 use_rerank = False
             use_hybrid = hybrid if hybrid is not None else HYBRID_RETRIEVAL_ENABLED
 
-            where = self._build_where_clause(tags=tags, section_path=section_path)
+            where = self._build_where_clause(
+                tags=tags,
+                section_path=section_path,
+                where_filter={"source": {"$in": sources}} if sources else None,
+            )
 
             variants = retrieval.resolve_variants(
                 query_text,
@@ -549,6 +558,7 @@ class RAGManager:
                 "rerank": use_rerank,
                 "hybrid": use_hybrid,
                 "use_facets": use_facets,
+                "sources": sources,
             }
             recorded_results = [
                 {
@@ -581,6 +591,7 @@ class RAGManager:
                     "diversity": diversity,
                     "rerank": rerank,
                     "hybrid": hybrid,
+                    "sources": sources,
                 },
                 results=[],
                 status="failed",

@@ -481,3 +481,101 @@ def test_mostly_mismatched_parts_still_fall_back_to_section_path(vault):
 
     parts, _ = locate_section_parts(f"[[{DOC}]] §2.1", [])
     assert parts and all(p.approximate for p in parts)
+
+
+# ── retrieval per truncated document ──────────────────────────────────────
+
+
+def _long_document(tmp_path, name, parts=2):
+    folder = tmp_path / name
+    folder.mkdir()
+    stitched = folder / f"{name} (Stitched).md"
+    stitched.write_text("o" * 30_000, encoding="utf-8")
+    for n in range(1, parts + 1):
+        (folder / f"{name} (Part {n}).md").write_text("p", encoding="utf-8")
+    return stitched
+
+
+def test_each_truncated_document_is_searched_on_its_own(monkeypatch, tmp_path):
+    from services.command_dispatcher import load_linked_sources, retrieve_from_truncated
+
+    alpha, beta = _long_document(tmp_path, "Alpha"), _long_document(tmp_path, "Beta")
+    short = tmp_path / "Short.md"
+    short.write_text("complete", encoding="utf-8")
+    paths = {"Alpha": (alpha, "stitched"), "Beta": (beta, "stitched"), "Short": (short, "direct")}
+    monkeypatch.setattr(
+        "services.command_dispatcher._resolve_source_paths", lambda title: [paths[title]]
+    )
+    sources, truncated = load_linked_sources(["Alpha", "Beta", "Short"])
+    assert len(sources) == 3
+    # Complete sources need no search; long ones are searched by Part.
+    assert truncated == [
+        ["Alpha (Part 1).md", "Alpha (Part 2).md"],
+        ["Beta (Part 1).md", "Beta (Part 2).md"],
+    ]
+
+    rag = MagicMock()
+    rag.query_similar_notes.side_effect = lambda query, top_k, sources: [f"HIT {sources[0]}"]
+    found = retrieve_from_truncated(rag, "比較 [[Alpha]] 和 [[Beta]] 的參數", truncated)
+    assert found == ["HIT Alpha (Part 1).md", "HIT Beta (Part 1).md"]
+    # Titles would pull results toward each introduction.
+    for call in rag.query_similar_notes.call_args_list:
+        assert "Alpha" not in call.args[0] and "參數" in call.args[0]
+
+
+def test_searchable_files_use_the_names_on_disk(tmp_path):
+    from services.command_dispatcher import _searchable_files
+
+    stitched = _long_document(tmp_path, "Broadly Beneficial", parts=1)
+    # The index is case-sensitive; links and macOS paths are not.
+    typed = stitched.with_name(stitched.name.upper())
+    assert _searchable_files(typed, "synthesis") == [stitched.name]
+    assert _searchable_files(stitched, "stitched") == ["Broadly Beneficial (Part 1).md"]
+    # An explicit Part link stays limited to that Part.
+    part = stitched.with_name("Broadly Beneficial (Part 1).md")
+    assert _searchable_files(part, "part") == [part.name]
+
+
+def test_truncated_documents_share_the_reserve(tmp_path):
+    from services.command_dispatcher import _CHAT_RETRIEVAL_RESERVE, retrieve_from_truncated
+
+    hits = {"a.md": "a" * 20_000, "b.md": "b" * 3_000}
+    rag = MagicMock()
+    rag.query_similar_notes.side_effect = lambda query, top_k, sources: [hits[sources[0]]]
+    long_hit, short_hit = retrieve_from_truncated(rag, "[[A]]", [["a.md"], ["b.md"]])
+    assert short_hit == hits["b.md"]
+    assert long_hit.count("a") == _CHAT_RETRIEVAL_RESERVE - 3_000
+    assert rag.query_similar_notes.call_args.args[0] == "[[A]]"  # nothing else to search for
+
+
+def test_chat_puts_document_passages_before_general_ones(monkeypatch, tmp_path):
+    from watchers.prompt_watcher import PromptWatcher
+
+    docs = {n: _long_document(tmp_path, n) for n in ("Alpha", "Beta")}
+    monkeypatch.setattr(
+        "services.command_dispatcher._resolve_source_paths", lambda t: [(docs[t], "stitched")]
+    )
+    monkeypatch.setattr("services.command_dispatcher.FROM_LLM_DIR", tmp_path)
+
+    def search(query, top_k=3, sources=None):
+        beta = "### [來自筆記: Beta (Part 1)]\n" + "B" * 7_000
+        if sources is None:  # the whole-vault search only finds Beta
+            return [beta, "### [來自筆記: Beta (Part 2)]\n" + "C" * 7_000]
+        return [beta] if "Beta" in sources[0] else ["### [來自筆記: Alpha (Part 2)]\nALPHA-LATE"]
+
+    rag, llm = MagicMock(), MagicMock()
+    rag.query_similar_notes.side_effect = search
+    llm.answer_query.return_value = "answer"
+    llm.current_trace_ids.return_value = []
+    llm.current_run_id.return_value = None
+    prompt = tmp_path / "ask.md"
+    prompt.write_text("比較 [[Alpha]] 和 [[Beta]]", encoding="utf-8")
+    watcher = PromptWatcher(llm, rag)
+    monkeypatch.setattr(watcher, "_archive_raw", MagicMock())
+    watcher.process_prompt(prompt)
+    _, context = llm.answer_query.call_args[0]
+
+    assert "ALPHA-LATE" in context
+    assert context.count("B" * 7_000) == 1  # found twice, sent once
+    assert context.index("Beta (Part 1)") < context.index("Beta (Part 2)")
+    assert len(context) < 40_000 + 1_000

@@ -149,9 +149,29 @@ def detect_planner_flags(lower_query: str) -> dict:
     }
 
 
-def load_linked_sources(target_entities: list[str]) -> list[str]:
-    """Load explicitly linked vault sources for default Q&A prompts."""
+def _searchable_files(path: Path, kind: str) -> list[str]:
+    """File names, as indexed, that hold the content of one linked source.
+
+    A Stitched page maps to its Parts, so answers can cite a Part. Names come
+    from the directory listing: links may differ from the disk in letter case,
+    which macOS accepts but the index does not.
+    """
+    on_disk = [p.name for p in path.parent.iterdir()]
+    if kind == "stitched":
+        parts = sorted(n for n in on_disk if re.search(r" \(Part \d+\)\.md$", n))
+        if parts:
+            return parts
+    return [n for n in on_disk if n.casefold() == path.name.casefold()]
+
+
+def load_linked_sources(target_entities: list[str]) -> tuple[list[str], list[list[str]]]:
+    """Load explicitly linked vault sources for default Q&A prompts.
+
+    Returns ``(sources, truncated)``; ``truncated`` holds, for each source cut
+    to its opening, the files to search for the passages that were left out.
+    """
     loaded_sources = []
+    truncated: list[list[str]] = []
     max_chars = LOAD_SOURCES_MAX_CHARS_PER_SOURCE
     target_titles = [t.split("|")[0].strip() for t in target_entities]
     for title in target_titles:
@@ -162,8 +182,44 @@ def load_linked_sources(target_entities: list[str]) -> list[str]:
         text = "\n\n".join(path.read_text(encoding="utf-8") for path, _ in resolved)
         if max_chars > 0 and len(text) > max_chars:
             text = text[:max_chars].rstrip() + _LINKED_SOURCE_TRUNCATED
+            files = [name for path, kind in resolved for name in _searchable_files(path, kind)]
+            if files and files not in truncated:
+                truncated.append(files)
         loaded_sources.append(f"## Source: {title}\n\n{text}")
-    return loaded_sources
+    return loaded_sources, truncated
+
+
+def _cut_snippet(snippet: str, max_chars: int) -> str:
+    if len(snippet) <= max_chars:
+        return snippet
+    return snippet[:max_chars].rstrip() + "\n\n> 此檢索片段僅提供開頭。"
+
+
+def retrieve_from_truncated(rag, query_content: str, truncated: list[list[str]]) -> list[str]:
+    """Search each truncated document on its own, sharing the reserve fairly.
+
+    One search over the whole vault can return passages of a single document,
+    leaving the others with only their opening.
+    """
+    if not truncated:
+        return []
+    # Titles in the question pull results toward each document's introduction,
+    # and the search is already limited to that document.
+    query = re.sub(r"\[\[.*?\]\]", " ", query_content).strip() or query_content
+    per_document = 2 if len(truncated) == 1 else 1
+    found: list[str] = []
+    for files in truncated:
+        for snippet in rag.query_similar_notes(query, top_k=per_document, sources=files) or []:
+            if snippet not in found:
+                found.append(snippet)
+
+    # Shortest first, so room a short snippet leaves goes to the longer ones.
+    remaining = _CHAT_RETRIEVAL_RESERVE
+    kept: dict[str, str] = {}
+    for left, snippet in zip(range(len(found), 0, -1), sorted(found, key=len)):
+        kept[snippet] = _cut_snippet(snippet, remaining // left)
+        remaining -= min(len(snippet), remaining // left)
+    return [kept[snippet] for snippet in found]
 
 
 def make_room_for_retrieval(sources: list[str], needed: int) -> list[str]:
@@ -387,22 +443,27 @@ class CommandDispatcher:
         # A whole-document link to a document whose section was located is
         # replaced by the located Parts; explicit Part links are kept.
         linked = [t for t in target_entities if t.split("|")[0].strip() not in located_docs]
-        loaded_sources = load_linked_sources(linked) + section_sources
-        relevant = self.rag.query_similar_notes(query_content, top_k=settings.SEARCH_DEPTH)
+        linked_sources, truncated = load_linked_sources(linked)
+        loaded_sources = linked_sources + section_sources
         # A truncated source holds only its opening, so retrieval is the only
-        # way later passages reach the model.
+        # way later passages reach the model: those documents come first.
+        relevant = retrieve_from_truncated(self.rag, query_content, truncated)
+        for snippet in (
+            self.rag.query_similar_notes(query_content, top_k=settings.SEARCH_DEPTH) or []
+        ):
+            # A passage already kept, whole or cut, starts with the same text.
+            if not any(snippet[:500] == kept[:500] for kept in relevant):
+                relevant.append(snippet)
         loaded_sources = make_room_for_retrieval(
-            loaded_sources, min(_CHAT_RETRIEVAL_RESERVE, sum(map(len, relevant or [])))
+            loaded_sources, min(_CHAT_RETRIEVAL_RESERVE, sum(map(len, relevant)))
         )
         context_parts = loaded_sources
         remaining = _CHAT_SUPPLEMENTAL_CONTEXT_LIMIT - sum(map(len, loaded_sources))
-        for snippet in relevant or []:
+        for snippet in relevant:
             if remaining <= 0:
                 break
             # An atomic Markdown block can exceed the retrieval chunk target.
-            max_chars = min(remaining, _CHAT_RETRIEVED_SNIPPET_MAX_CHARS)
-            if len(snippet) > max_chars:
-                snippet = snippet[:max_chars].rstrip() + "\n\n> 此檢索片段僅提供開頭。"
+            snippet = _cut_snippet(snippet, min(remaining, _CHAT_RETRIEVED_SNIPPET_MAX_CHARS))
             context_parts.append(snippet)
             remaining -= len(snippet)
 

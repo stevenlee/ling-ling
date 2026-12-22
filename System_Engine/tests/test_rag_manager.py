@@ -229,6 +229,27 @@ class TestRAGManagerLogic:
 
         shutil.rmtree(manager.db_dir, ignore_errors=True)
 
+    def test_sources_limit_the_search_to_named_files(self, tmp_path):
+        manager = RAGManager(db_path=str(tmp_path / "sources_db"))
+        manager.trace_store = MagicMock()
+        manager.collection.add(
+            ids=["a", "b"],
+            documents=["label smoothing", "label smoothing of another document"],
+            embeddings=[[0.1] * 384, [0.1] * 384],
+            metadatas=[
+                {"title": "A (Part 3)", "source": "A (Part 3).md"},
+                {"title": "B (Part 1)", "source": "B (Part 1).md"},
+            ],
+        )
+        with patch.object(manager.collection, "query", wraps=manager.collection.query) as query:
+            query.side_effect = lambda query_texts, **kw: type(manager.collection).query(
+                manager.collection, query_embeddings=[[0.1] * 384], **kw
+            )
+            hits = manager.query_notes("smoothing", sources=["B (Part 1).md"], raise_on_error=True)
+            text = manager.query_similar_notes("smoothing", sources=["A (Part 3).md"])
+        assert [h["metadata"]["title"] for h in hits] == ["B (Part 1)"]
+        assert text == ["### [來自筆記: A (Part 3)]\nlabel smoothing"]
+
     def test_fail_fast_mismatch_guard(self, tmpdir):
         # Create a mock database collection with a mismatching configuration
         db_path = Path(tmpdir) / "test_mismatch_db"
